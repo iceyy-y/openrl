@@ -119,17 +119,18 @@ gcloud container clusters get-credentials "${CLUSTER}" --location="${REGION}"
 Install two drivers:
 
 - **The NVIDIA GPU driver**, the kernel driver and CUDA libraries on the node. GKE normally installs it, but the pool above turns that off (`gpu-driver-version=disabled`) as the GKE DRA setup requires, so install it with Google's installer DaemonSet. The `latest` installer also provides the CUDA checkpoint support the FFT bundle needs.
-- **The NVIDIA DRA driver**, a Kubernetes add-on (Helm v3). It replaces the GKE device plugin, which exposes GPUs as an `nvidia.com/gpu` count. Instead, it publishes each GPU as a `ResourceSlice` with its model and memory, and allocates GPUs to `ResourceClaim`s of DeviceClass `gpu.nvidia.com`. The OpenRL scheduler places every worker by creating such a claim, so without this driver no worker is ever placed. Chart 25.8.0 refuses to install with GPU allocation on (its default) unless you also set `gpuResourcesEnabledOverride=true`. Keep allocation on: the chart's alternative, `resources.gpus.enabled=false`, publishes no GPUs.
+- **The NVIDIA DRA driver**, a Kubernetes add-on (Helm v3). It replaces the GKE device plugin, which exposes GPUs as an `nvidia.com/gpu` count. Instead, it publishes each GPU as a `ResourceSlice` with its model and memory, and allocates GPUs to `ResourceClaim`s of DeviceClass `gpu.nvidia.com`. The OpenRL scheduler places every worker by creating such a claim, so without this driver no worker is ever placed. The chart refuses to install with GPU allocation on (its default) unless you also set `gpuResourcesEnabledOverride=true`. Keep allocation on: the chart's alternative, `resources.gpus.enabled=false`, publishes no GPUs.
 
 ```bash
 kubectl apply -f https://raw.githubusercontent.com/GoogleCloudPlatform/container-engine-accelerators/master/nvidia-driver-installer/cos/daemonset-preloaded-latest.yaml
 
-helm repo add nvidia https://helm.ngc.nvidia.com/nvidia
-helm install nvidia-dra-driver-gpu nvidia/nvidia-dra-driver-gpu \
-  --version="25.8.0" --create-namespace --namespace nvidia-dra-driver-gpu \
+helm install dra-driver-nvidia-gpu oci://registry.k8s.io/dra-driver-nvidia/charts/dra-driver-nvidia-gpu \
+  --version="0.5.1" --create-namespace --namespace nvidia-dra-driver-gpu \
   --set nvidiaDriverRoot="/home/kubernetes/bin/nvidia/" \
   --set gpuResourcesEnabledOverride=true
 ```
+
+The chart moved from NVIDIA's NGC repository to `kubernetes-sigs`. If the cluster still runs the old one, stop the OpenRL jobs and run `helm uninstall nvidia-dra-driver-gpu -n nvidia-dra-driver-gpu` before installing this one, since both create the same DeviceClasses.
 
 Check that the GPU node has a `ResourceSlice` from driver `gpu.nvidia.com` listing both GPUs:
 
@@ -194,6 +195,12 @@ Worker pods appear once a client creates a model. Inspect them and their GPU all
 kubectl -n openrl-system get workloads,resourceclaims,pods
 ```
 
+GPU metrics are a separate install. GKE's managed DCGM exporter skips this pool because the pool disables GKE's driver install, so add the OpenRL exporter if you want GPU utilization and memory in Cloud Monitoring or the inspection API. It runs as a privileged DaemonSet:
+
+```bash
+kubectl apply --server-side -f https://github.com/openrl-dev/openrl/releases/latest/download/openrl-dcgm.yaml
+```
+
 Kueue is not required for this setup. If you want cluster queueing and gang admission for multi-pod RL runs, see [Gang Scheduling with Kueue](kueue.md).
 
 ## 4. Port-Forward the API server
@@ -212,6 +219,16 @@ curl http://127.0.0.1:23500/api/v1/get_server_capabilities
 ```
 
 The OpenRL server is now available at `http://127.0.0.1:23500`.
+
+## Shared Clusters
+
+On a cluster other teams use, anyone with the `edit` role in a namespace can claim this pool's GPUs through DRA. If only OpenRL should use the pool, reserve NVIDIA GPU claims for `openrl-system` with an admission policy. This needs Kubernetes 1.34 or newer:
+
+```bash
+kubectl apply -f https://raw.githubusercontent.com/openrl-dev/openrl/main/k8s/deploy/shared-cluster/restrict-gpu-claims.yaml
+```
+
+Kubernetes now refuses a new `ResourceClaim` or `ResourceClaimTemplate` for an NVIDIA GPU in any other namespace. Claims that already exist keep working until they are deleted. If teams are meant to share the pool, use [Kueue](kueue.md) instead, since this policy blocks their claims.
 
 ## 5. Clean Up
 
