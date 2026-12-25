@@ -8,6 +8,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from server import api_server
+from server.lora_snapshots import snapshot_name
 from server.store import InMemoryStateStore, InMemoryStore
 from server.worker_manager import LocalWorkerManager
 from tests.api_client import asgi_client
@@ -255,6 +256,35 @@ class ApiServerPathTest(ApiServerTest):
     self.assertEqual(info["lora_rank"], 8)
     self.assertEqual(missing.status_code, 404)
     self.assertEqual(missing.json(), {"error": "No checkpoint at tinker://job-a/weights/never"})
+
+  def test_weights_info_reads_a_sampler_weights_checkpoint_on_disk(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp_dir, patch.object(api_server, "TMP_DIR", tmp_dir):
+      state_dir = os.path.join(tmp_dir, "sampler_full", "job-a", "sampler_weights", "sampler-1")
+      os.makedirs(state_dir)
+      with open(os.path.join(state_dir, "metadata.json"), "w") as f:
+        json.dump({"base_model": "google/gemma-4-e2b", "model_id": "job-a", "kind": "sampler"}, f)
+      info = self.post("weights_info", {"tinker_path": "tinker://job-a/sampler_weights/sampler-1"})
+      missing = self.post("weights_info", {"tinker_path": "tinker://job-a/sampler_weights/never"})
+    self.assertEqual(info.status_code, 200, info.text)
+    self.assertEqual(info.json()["base_model"], "google/gemma-4-e2b")
+    self.assertFalse(info.json()["is_lora"])
+    self.assertIsNone(info.json()["lora_rank"])
+    self.assertEqual(missing.status_code, 404)
+    self.assertEqual(missing.json(), {"error": "No checkpoint at tinker://job-a/sampler_weights/never"})
+
+  def test_weights_info_reads_a_frozen_lora_sampler_checkpoint(self) -> None:
+    ref = "tinker://job-a/sampler_weights/sampler-1"
+    with tempfile.TemporaryDirectory() as tmp_dir, patch.object(api_server, "TMP_DIR", tmp_dir):
+      snapshot_dir = os.path.join(tmp_dir, "sampler_lora", snapshot_name(ref))
+      os.makedirs(snapshot_dir)
+      with open(os.path.join(snapshot_dir, "adapter_config.json"), "w") as f:
+        json.dump({"base_model_name_or_path": "google/gemma-4-e2b", "r": 8}, f)
+      info = self.post("weights_info", {"tinker_path": ref})
+    self.assertEqual(info.status_code, 200, info.text)
+    self.assertEqual(
+      info.json(),
+      {"base_model": "google/gemma-4-e2b", "is_lora": True, "lora_rank": 8, "type": "weights_info"},
+    )
 
   def test_checkpoint_state_paths_accept_explicit_output_directories(self) -> None:
     self.assertEqual(api_server.checkpoint_state_path("job-a", "/mnt/checkpoints/final"), "/mnt/checkpoints/final")

@@ -614,6 +614,16 @@ def tinker_checkpoint_dir(path: str) -> str | None:
   return os.path.join(TMP_DIR, "checkpoints", owner, "weights", rest)
 
 
+def tinker_sampler_weights_dir(path: str) -> str | None:
+  """Disk directory for tinker://<model>/sampler_weights/<name>, else None."""
+  if not path.startswith("tinker://"):
+    return None
+  owner, sep, rest = path[len("tinker://") :].partition("/sampler_weights/")
+  if not (owner and sep):
+    return None
+  return os.path.join(TMP_DIR, "sampler_full", owner, "sampler_weights", rest)
+
+
 def checkpoint_state_path(model_id: str, name: str) -> str:
   """Where a named checkpoint lives. Names are scoped under the model that
   saved them, so two jobs calling save_state("final") never collide. A tinker
@@ -1627,28 +1637,47 @@ async def weights_info(req: WeightsInfoRequest):
 
 def checkpoint_info(path: str) -> dict[str, Any]:
   state_dir = tinker_checkpoint_dir(path) or (path if os.path.isabs(path) else None)
+  sampler_weights_dir = tinker_sampler_weights_dir(path) if state_dir is None else None
+  if state_dir is None:
+    state_dir = sampler_weights_dir
   metadata_path = os.path.join(state_dir, "metadata.json") if state_dir else None
-  if not metadata_path or not os.path.exists(metadata_path):
-    raise HTTPException(status_code=404, detail=f"No checkpoint at {path}")
-  with open(metadata_path) as f:
-    saved = json.load(f)
-  if not isinstance(saved, dict) or not isinstance(saved.get("base_model"), str) or not saved["base_model"]:
-    raise ValueError("Checkpoint metadata must specify base_model")
-  saved_model_id = saved.get("model_id", "")
-  if not isinstance(saved_model_id, str):
-    raise ValueError("Checkpoint model_id must be a string")
-  adapter_config_path = os.path.join(state_dir, saved_model_id, "adapter_config.json")
-  if not os.path.exists(adapter_config_path):
-    adapter_config_path = os.path.join(state_dir, "adapter_config.json")
-  is_lora = os.path.exists(adapter_config_path)
-  rank = None
-  if is_lora:
-    with open(adapter_config_path) as f:
-      adapter_config = json.load(f)
-    if not isinstance(adapter_config, dict):
-      raise ValueError("Checkpoint adapter config must be an object")
-    rank = adapter_config.get("r")
-  return {"base_model": saved["base_model"], "is_lora": is_lora, "lora_rank": rank, "type": "weights_info"}
+  if metadata_path and os.path.exists(metadata_path):
+    with open(metadata_path) as f:
+      saved = json.load(f)
+    if not isinstance(saved, dict) or not isinstance(saved.get("base_model"), str) or not saved["base_model"]:
+      raise ValueError("Checkpoint metadata must specify base_model")
+    saved_model_id = saved.get("model_id", "")
+    if not isinstance(saved_model_id, str):
+      raise ValueError("Checkpoint model_id must be a string")
+    adapter_config_path = os.path.join(state_dir, saved_model_id, "adapter_config.json")
+    if not os.path.exists(adapter_config_path):
+      adapter_config_path = os.path.join(state_dir, "adapter_config.json")
+    is_lora = os.path.exists(adapter_config_path)
+    rank = None
+    if is_lora:
+      adapter_config = _read_adapter_config(adapter_config_path)
+      rank = adapter_config.get("r")
+    return {"base_model": saved["base_model"], "is_lora": is_lora, "lora_rank": rank, "type": "weights_info"}
+
+  # LoRA sampler checkpoints are frozen adapter snapshots without metadata.json.
+  if sampler_weights_dir:
+    adapter_config_path = os.path.join(TMP_DIR, "sampler_lora", snapshot_name(path), "adapter_config.json")
+    if os.path.exists(adapter_config_path):
+      adapter_config = _read_adapter_config(adapter_config_path)
+      base_model = adapter_config.get("base_model_name_or_path")
+      if not isinstance(base_model, str) or not base_model:
+        raise ValueError("Checkpoint adapter config must specify base_model_name_or_path")
+      return {"base_model": base_model, "is_lora": True, "lora_rank": adapter_config.get("r"), "type": "weights_info"}
+
+  raise HTTPException(status_code=404, detail=f"No checkpoint at {path}")
+
+
+def _read_adapter_config(config_path: str) -> dict[str, Any]:
+  with open(config_path) as f:
+    adapter_config = json.load(f)
+  if not isinstance(adapter_config, dict):
+    raise ValueError("Checkpoint adapter config must be an object")
+  return adapter_config
 
 
 # *** SamplingClient endpoints ***
